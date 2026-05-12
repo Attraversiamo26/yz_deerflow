@@ -86,6 +86,9 @@ def get_available_tools(
         from deerflow.tools.skill_manage_tool import skill_manage_tool
 
         builtin_tools.append(skill_manage_tool)
+    # Always add skill execute tool for executing custom skills
+    from deerflow.tools.skill_execute_tool import skill_execute_tool
+    builtin_tools.append(skill_execute_tool)
 
     # Add subagent tools only if enabled via runtime parameter
     if subagent_enabled:

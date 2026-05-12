@@ -27,6 +27,8 @@ from deerflow.skills.manager import (
     validate_skill_markdown_content,
 )
 from deerflow.skills.security_scanner import scan_skill_content
+from deerflow.skills.template_parser import parse_template
+from deerflow.skills.skill_generator import create_skill_from_content, create_skill_from_template
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +86,45 @@ class CustomSkillHistoryResponse(BaseModel):
 
 class SkillRollbackRequest(BaseModel):
     history_index: int = Field(default=-1, description="History entry index to restore from, defaulting to the latest change.")
+
+
+class TemplateConvertRequest(BaseModel):
+    content: str = Field(..., description="Markdown template content to convert to a skill")
+    skill_name: str | None = Field(None, description="Optional skill name (auto-generated from title if not provided)")
+    overwrite: bool = Field(default=False, description="Whether to overwrite existing skill with same name")
+
+
+class TemplateVariableResponse(BaseModel):
+    name: str
+    type: str
+    required: bool
+    description: str
+
+
+class TemplateSectionResponse(BaseModel):
+    title: str
+    level: int
+
+
+class TemplateConvertResponse(BaseModel):
+    success: bool = Field(..., description="Whether the conversion was successful")
+    skill_name: str = Field(..., description="Name of the created skill")
+    skill_dir: str = Field(..., description="Directory where the skill was created")
+    variables: list[TemplateVariableResponse] = Field(default_factory=list, description="Extracted variables")
+    sections: list[TemplateSectionResponse] = Field(default_factory=list, description="Extracted sections")
+    message: str = Field(..., description="Conversion result message")
+
+
+class TemplatePreviewRequest(BaseModel):
+    content: str = Field(..., description="Markdown template content to preview")
+
+
+class TemplatePreviewResponse(BaseModel):
+    title: str = Field(..., description="Extracted title from template")
+    description: str = Field(..., description="Extracted description from template")
+    suggested_name: str = Field(..., description="Suggested skill name")
+    variables: list[TemplateVariableResponse] = Field(default_factory=list, description="Extracted variables")
+    sections: list[TemplateSectionResponse] = Field(default_factory=list, description="Extracted sections")
 
 
 def _skill_to_response(skill: Skill) -> SkillResponse:
@@ -370,3 +411,306 @@ async def update_skill(skill_name: str, request: SkillUpdateRequest, config: App
     except Exception as e:
         logger.error(f"Failed to update skill {skill_name}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to update skill: {str(e)}")
+
+
+@router.post(
+    "/skills/convert-template",
+    response_model=TemplateConvertResponse,
+    summary="Convert Template to Skill",
+    description="Convert a Markdown template to a DeerFlow skill with extracted variables and structure.",
+)
+async def convert_template_to_skill(request: TemplateConvertRequest, config: AppConfig = Depends(get_config)) -> TemplateConvertResponse:
+    try:
+        scan = await scan_skill_content(request.content, executable=False, location="template.md", app_config=config)
+        if scan.decision == "block":
+            raise HTTPException(status_code=400, detail=f"Security scan blocked the template: {scan.reason}")
+        result = await create_skill_from_content(
+            content=request.content,
+            skill_name=request.skill_name,
+            overwrite=request.overwrite,
+        )
+        if result.get("skill_name"):
+            append_history(
+                result["skill_name"],
+                {
+                    "action": "template_convert",
+                    "author": "human",
+                    "thread_id": None,
+                    "file_path": "SKILL.md",
+                    "scanner": {"decision": scan.decision, "reason": scan.reason},
+                },
+                app_config=config,
+            )
+        await refresh_skills_system_prompt_cache_async()
+        return TemplateConvertResponse(
+            success=result.get("success", False),
+            skill_name=result.get("skill_name", ""),
+            skill_dir=result.get("skill_dir", ""),
+            variables=[
+                TemplateVariableResponse(
+                    name=v.get("name", ""),
+                    type=v.get("type", "string"),
+                    required=v.get("required", True),
+                    description=v.get("description", ""),
+                )
+                for v in result.get("variables", [])
+            ],
+            sections=[
+                TemplateSectionResponse(
+                    title=s.get("title", ""),
+                    level=s.get("level", 1),
+                )
+                for s in result.get("sections", [])
+            ],
+            message=result.get("message", ""),
+        )
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to convert template: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to convert template: {str(e)}")
+
+
+@router.post(
+    "/skills/preview-template",
+    response_model=TemplatePreviewResponse,
+    summary="Preview Template Conversion",
+    description="Preview what a Markdown template would look like when converted to a skill, without actually creating it.",
+)
+async def preview_template_conversion(request: TemplatePreviewRequest) -> TemplatePreviewResponse:
+    try:
+        from deerflow.skills.skill_generator import generate_skill_name
+        template = parse_template(request.content)
+        suggested_name = generate_skill_name(template.title)
+        return TemplatePreviewResponse(
+            title=template.title,
+            description=template.description,
+            suggested_name=suggested_name,
+            variables=[
+                TemplateVariableResponse(
+                    name=v.name,
+                    type=v.var_type.value,
+                    required=v.required,
+                    description=v.description,
+                )
+                for v in template.variables
+            ],
+            sections=[
+                TemplateSectionResponse(
+                    title=s.title,
+                    level=s.level,
+                )
+                for s in template.sections
+            ],
+        )
+    except Exception as e:
+        logger.error(f"Failed to preview template: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to preview template: {str(e)}")
+
+
+# ==========================================
+# Skill Execution and Workflow Management
+# ==========================================
+
+class SkillExecuteRequest(BaseModel):
+    """Request model for executing a skill."""
+    skill_id: str = Field(..., description="ID of the skill to execute")
+    params: dict = Field(default_factory=dict, description="Parameters to pass to the skill")
+
+
+class SkillExecuteResponse(BaseModel):
+    """Response model for skill execution."""
+    success: bool
+    result: dict | None = None
+    error: str | None = None
+    output_files: list[str] = Field(default_factory=list)
+
+
+class WorkflowListResponse(BaseModel):
+    """Response model for listing workflows."""
+    workflows: list[dict]
+
+
+class WorkflowCreateRequest(BaseModel):
+    """Request model for creating a workflow."""
+    name: str
+    description: str
+    steps: list[dict] = Field(default_factory=list)
+    mode: str = Field(default="sequential", description="Execution mode: sequential or parallel")
+
+
+class WorkflowExecuteRequest(BaseModel):
+    """Request model for executing a workflow."""
+    workflow_id: str
+    params: dict = Field(default_factory=dict, description="Global parameters to pass to all steps")
+
+
+class ParallelSkillsRequest(BaseModel):
+    """Request model for executing multiple skills in parallel."""
+    skill_ids: list[str]
+    params: dict = Field(default_factory=dict, description="Parameters to pass to all skills")
+
+
+@router.post("/skills/execute", response_model=SkillExecuteResponse, summary="Execute Skill")
+async def execute_skill(request: SkillExecuteRequest, config: AppConfig = Depends(get_config)) -> SkillExecuteResponse:
+    try:
+        from deerflow.skills.executor import get_skill_executor
+        from deerflow.skills.manager import get_skill_manager
+        
+        skill_manager = get_skill_manager()
+        skill_executor = get_skill_executor()
+        
+        skill = await skill_manager.get_skill_by_id(request.skill_id)
+        if not skill:
+            raise HTTPException(status_code=404, detail=f"Skill '{request.skill_id}' not found")
+        
+        result = await skill_executor.execute_skill(skill, request.params)
+        
+        return SkillExecuteResponse(
+            success=result.get("success", False),
+            result=result,
+            error=result.get("error"),
+            output_files=result.get("output_files", []),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to execute skill: {e}", exc_info=True)
+        return SkillExecuteResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+@router.post("/skills/execute-parallel", summary="Execute Multiple Skills in Parallel")
+async def execute_skills_parallel(request: ParallelSkillsRequest, config: AppConfig = Depends(get_config)) -> dict:
+    try:
+        from deerflow.workflows import get_workflow_engine
+        engine = get_workflow_engine()
+        
+        results = await engine.execute_skills_parallel(request.skill_ids, request.params)
+        
+        return {
+            "success": True,
+            "results": results,
+        }
+    except Exception as e:
+        logger.error(f"Failed to execute skills in parallel: {e}", exc_info=True)
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@router.get("/workflows", response_model=WorkflowListResponse, summary="List Workflows")
+async def list_workflows(config: AppConfig = Depends(get_config)) -> WorkflowListResponse:
+    try:
+        from deerflow.workflows import get_workflow_engine
+        engine = get_workflow_engine()
+        
+        workflows = engine.list_workflows()
+        
+        return WorkflowListResponse(
+            workflows=[
+                {
+                    "id": w.id,
+                    "name": w.name,
+                    "description": w.description,
+                    "mode": w.mode.name.lower(),
+                    "step_count": len(w.steps),
+                }
+                for w in workflows
+            ]
+        )
+    except Exception as e:
+        logger.error(f"Failed to list workflows: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to list workflows: {str(e)}")
+
+
+@router.post("/workflows", summary="Create Workflow")
+async def create_workflow(request: WorkflowCreateRequest, config: AppConfig = Depends(get_config)) -> dict:
+    try:
+        from deerflow.workflows import get_workflow_engine
+        engine = get_workflow_engine()
+        
+        workflow = engine.create_workflow(
+            name=request.name,
+            description=request.description,
+            steps=request.steps,
+            mode=request.mode,
+        )
+        
+        return {
+            "success": True,
+            "workflow_id": workflow.id,
+            "workflow": {
+                "id": workflow.id,
+                "name": workflow.name,
+                "description": workflow.description,
+                "mode": workflow.mode.name.lower(),
+            },
+        }
+    except Exception as e:
+        logger.error(f"Failed to create workflow: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to create workflow: {str(e)}")
+
+
+@router.post("/workflows/execute", summary="Execute Workflow")
+async def execute_workflow(request: WorkflowExecuteRequest, config: AppConfig = Depends(get_config)) -> dict:
+    try:
+        from deerflow.workflows import get_workflow_engine
+        engine = get_workflow_engine()
+        
+        workflow = engine.get_workflow(request.workflow_id)
+        if not workflow:
+            raise HTTPException(status_code=404, detail=f"Workflow '{request.workflow_id}' not found")
+        
+        execution = await engine.execute_workflow(workflow, request.params)
+        
+        return {
+            "success": True,
+            "execution_id": execution.id,
+            "status": execution.status.name,
+            "outputs": execution.outputs,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to execute workflow: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to execute workflow: {str(e)}")
+
+
+@router.get("/workflows/executions/{execution_id}", summary="Get Workflow Execution Status")
+async def get_workflow_execution(execution_id: str, config: AppConfig = Depends(get_config)) -> dict:
+    try:
+        from deerflow.workflows import get_workflow_engine
+        engine = get_workflow_engine()
+        
+        execution = engine.get_execution(execution_id)
+        if not execution:
+            raise HTTPException(status_code=404, detail=f"Execution '{execution_id}' not found")
+        
+        return {
+            "execution_id": execution.id,
+            "workflow_id": execution.workflow_id,
+            "status": execution.status.name,
+            "start_time": execution.start_time.isoformat() if execution.start_time else None,
+            "end_time": execution.end_time.isoformat() if execution.end_time else None,
+            "error": execution.error,
+            "steps": {
+                step_id: {
+                    "skill_id": step.skill_id,
+                    "status": step.status.name,
+                    "error": step.error,
+                }
+                for step_id, step in execution.steps.items()
+            },
+            "outputs": execution.outputs,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get execution: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to get execution: {str(e)}")
