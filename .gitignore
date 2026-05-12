@@ -37,20 +37,6 @@ coverage.xml
 coverage/
 .deer-flow/
 .claude/
-skills/custom/*
-!skills/custom/**/SKILL.md
-!skills/custom/**/analyze.js
-!skills/custom/**/generate_pdf.py
-!skills/custom/**/scripts/
-!skills/custom/**/data/
-!skills/custom/**/线路*
-!skills/custom/**/输出结果/
-custom_skills/
-cookies.txt
-
-logs/
-log/
-debug.log
 
 # Local git hooks (keep only on this machine, do not push)
 .githooks/
@@ -62,9 +48,10 @@ sandbox_image_cache.tar
 # ignore the legacy `web` folder
 web/
 
-cookies.txt
-.trae/
-IMPLEMENTATION_SUMMARY.md
+# logs
+logs/
+log/
+debug.log
 
 # Deployment artifacts
 backend/Dockerfile.langgraph
@@ -74,3 +61,13 @@ config.yaml.bak
 /frontend/playwright-report/
 .gstack/
 .worktrees
+
+# Temporary files
+*.tmp
+*.temp
+~$*
+
+# node_modules (but keep skill code)
+skills/custom/*/node_modules/
+custom_skills/*/node_modules/
+custom_skills/*/*/node_modules/
